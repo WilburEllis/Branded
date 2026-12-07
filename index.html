@@ -2793,7 +2793,7 @@ function AnalyticsDashboard() {
 // fully manual entry.
 const COMMODITIES = {
   uan32:  { name: "32% UAN",        weight: 11.06 },
-  uan28:  { name: "28% UAN",        weight: 10.60 },
+  uan28:  { name: "28-0-0-5",       weight: 11.06 },  // was "28% UAN" at 10.60; renamed + Yara 28+S spec weight at 68°F (Nathan, 2026-12-04)
   // weight corrected 2026-10-30 (Nathan: real supplier spec is 12.01, was
   // 11.74 to match FertHub's own value, which was itself wrong -- see
   // Fert_Hub_v5_9_7.html's phosphate_1137 entry). Only affects the truck-
@@ -2885,6 +2885,10 @@ function BlendCalculator({ profile, district, location, txData, overridesMap, hi
   // (2026-10-14, Nathan: edit either Rate/ac or Total Gal/Load, the other
   // recomputes automatically.)
   const [vaGalRaw, setVaGalRaw] = useState({});
+  // Which number is held for each value-add when the load changes (2026-12-04):
+  // "gal" = the Total Gal / Load the user typed stays put and the rate follows;
+  // otherwise the Rate stays put and the gallons follow (the old behavior).
+  const [vaLock, setVaLock] = useState({});
   const [vaPrices, setVaPrices] = useState({});
   const [vaPkgOverride, setVaPkgOverride] = useState({});
   // Sub-tab inside the Calc mode: "blend" is everything above (unchanged),
@@ -3188,6 +3192,18 @@ function BlendCalculator({ profile, district, location, txData, overridesMap, hi
     const profitPerGal = sellPrice - p.cost;
 
     let usageGal = 0, profit = 0, explanation = "";
+    const lockedGal = vaLock[p.matchName] === "gal" ? parseFloat(vaGalRaw[p.matchName]) : NaN;
+    if (!isNaN(lockedGal) && lockedGal >= 0) {
+      // Gallons are held: keep exactly what was typed, work the rate back out for display
+      usageGal = lockedGal;
+      profit = usageGal * profitPerGal;
+      const qts = usageGal * 4;
+      let shownRate = null;
+      if (p.isNTreatment) { if (loadWeightTons > 0) shownRate = qts / loadWeightTons; }
+      else if (acresPerLoad > 0) { const qpa = qts / acresPerLoad; shownRate = p.rateUnit === "pt/ac" ? qpa * 2 : p.rateUnit === "gal/ac" ? qpa / 4 : qpa; }
+      explanation = qts.toFixed(1) + " qt · " + usageGal.toFixed(2) + " gal held per load";
+      return { ...p, active: true, usageGal, profit, explanation, sellPrice, rate: shownRate, galLocked: true };
+    }
     if (p.isNTreatment) {
       if (loadWeightTons > 0) {
         const totalQts = loadWeightTons * rate;
@@ -3205,7 +3221,7 @@ function BlendCalculator({ profile, district, location, txData, overridesMap, hi
         profit = usageGal * profitPerGal;
         explanation = totalQts.toFixed(1) + " qt · " + usageGal.toFixed(2) + " gal · " + acresPerLoad.toFixed(1) + " ac @ " + gpa + " GPA";
       } else {
-        explanation = "Enter GPA to calculate";
+        explanation = "Enter GPA, or type Total Gal / Load below";
       }
     }
     return { ...p, active: true, usageGal, profit, explanation, sellPrice, rate };
@@ -3230,6 +3246,7 @@ function BlendCalculator({ profile, district, location, txData, overridesMap, hi
   // and have the other recompute automatically (2026-10-14).
   const onVaGalChange = (p, rawVal) => {
     setVaGalRaw(prev => ({ ...prev, [p.matchName]: rawVal }));
+    setVaLock(prev => ({ ...prev, [p.matchName]: "gal" }));
     const gal = parseFloat(rawVal);
     if (isNaN(gal) || gal < 0) return;
     const totalQts = gal * 4;
@@ -3444,7 +3461,7 @@ function BlendCalculator({ profile, district, location, txData, overridesMap, hi
               <input type="number" value={loadSize} onChange={e => setLoadSize(e.target.value)} onFocus={e => e.target.select()} onMouseUp={e => e.preventDefault()} step="100" style={inputStyle} />
             </div>
             <div style={{ flex: 1 }}>
-              <label style={{ ...labelStyle, color: gpa > 0 ? S.muted : S.amber }}>Application Rate (GPA){gpa <= 0 ? " — REQUIRED" : ""}</label>
+              <label style={{ ...labelStyle, color: gpa > 0 ? S.muted : S.amber }}>Application Rate (GPA){gpa <= 0 ? " — optional" : ""}</label>
               <input type="number" value={carrierGPA} onChange={e => setCarrierGPA(e.target.value)} onFocus={e => e.target.select()} onMouseUp={e => e.preventDefault()} step="0.5" placeholder="⚠ Enter gal/ac"
                 style={{ ...inputStyle, borderColor: gpa > 0 ? S.border : S.amber, boxShadow: gpa > 0 ? "none" : "0 0 10px rgba(232,162,48,.25)" }} />
               {gpa <= 0 && <div style={{ fontSize: 10, color: S.amber, marginTop: 4, fontWeight: 600 }}>↑ Required for value-add calculations</div>}
@@ -3493,7 +3510,24 @@ function BlendCalculator({ profile, district, location, txData, overridesMap, hi
             const isActive = activeVA[p.matchName] || false;
             const calc = vaCalcs.find(v => v.matchName === p.matchName);
             const currentPrice = vaPrices[p.matchName] !== undefined ? vaPrices[p.matchName] : p.target;
-            const currentRate = vaRates[p.matchName] !== undefined ? vaRates[p.matchName] : p.defaultRate;
+            const galLocked = vaLock[p.matchName] === "gal";
+            const currentRate = galLocked ? (calc && calc.rate != null ? String(+calc.rate.toFixed(3)) : "")
+              : vaRates[p.matchName] !== undefined ? vaRates[p.matchName] : p.defaultRate;
+            // Switch which number is held, keeping today's numbers as the starting point
+            const toggleLock = e => {
+              e.stopPropagation();
+              if (galLocked) {
+                if (calc && calc.rate != null) setVaRates(prev => ({ ...prev, [p.matchName]: String(+calc.rate.toFixed(3)) }));
+                setVaGalRaw(prev => { const n = { ...prev }; delete n[p.matchName]; return n; });
+                setVaLock(prev => ({ ...prev, [p.matchName]: "rate" }));
+              } else {
+                setVaGalRaw(prev => ({ ...prev, [p.matchName]: calc ? calc.usageGal.toFixed(2) : "0" }));
+                setVaLock(prev => ({ ...prev, [p.matchName]: "gal" }));
+              }
+            };
+            const lockTag = held => <button type="button" onClick={toggleLock} title={held ? "This number is held when the load changes. Tap to hold the other one instead." : "Tap to hold this number when the load changes"}
+              style={{ fontSize: 10, fontWeight: 700, padding: "2px 6px", marginRight: 4, borderRadius: 6, cursor: "pointer", border: "1px solid " + (held ? S.green : S.border), background: held ? "rgba(76,175,106,.12)" : "transparent", color: held ? S.green : S.muted }}>{held ? <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}><svg width="11" height="12" viewBox="0 0 12 14" aria-hidden="true"><rect x="1" y="6" width="10" height="7.5" rx="1.5" fill="currentColor" /><path d="M3.5 6V4.2a2.5 2.5 0 0 1 5 0V6" fill="none" stroke="currentColor" strokeWidth="1.6" /></svg>held</span>
+                : <svg width="11" height="12" viewBox="0 0 12 14" aria-label="unlocked"><rect x="1" y="6" width="10" height="7.5" rx="1.5" fill="currentColor" /><path d="M3.5 6V3.6a2.5 2.5 0 0 1 5-.4" fill="none" stroke="currentColor" strokeWidth="1.6" transform="translate(-2.6 0)" /></svg>}</button>;
             const sliderPct = p.target !== p.floor ? (currentPrice - p.floor) / (p.target - p.floor) : 1;
 
             return (
@@ -3548,8 +3582,9 @@ function BlendCalculator({ profile, district, location, txData, overridesMap, hi
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, marginBottom: 6 }}>
                       <span style={{ color: S.muted }}>Rate ({p.rateUnit})</span>
                       <span style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                        <input type="number" value={currentRate} min={p.rateMin} max={p.rateMax} step={p.rateStep || 0.5}
-                          onChange={e => { setVaRates(prev => ({ ...prev, [p.matchName]: e.target.value })); setVaGalRaw(prev => { const n = { ...prev }; delete n[p.matchName]; return n; }); }}
+                        {lockTag(!galLocked)}
+                        <input type="number" value={currentRate} placeholder={galLocked ? "add GPA" : ""} min={p.rateMin} max={p.rateMax} step={p.rateStep || 0.5}
+                          onChange={e => { setVaRates(prev => ({ ...prev, [p.matchName]: e.target.value })); setVaGalRaw(prev => { const n = { ...prev }; delete n[p.matchName]; return n; }); setVaLock(prev => ({ ...prev, [p.matchName]: "rate" })); }}
                           onFocus={e => e.target.select()} onMouseUp={e => e.preventDefault()}
                           onClick={e => e.stopPropagation()}
                           style={{ width: 55, padding: "4px 6px", background: S.card, border: "1px solid " + S.border, borderRadius: 6, color: S.text, fontSize: 13, textAlign: "center", outline: "none" }} />
@@ -3564,13 +3599,14 @@ function BlendCalculator({ profile, district, location, txData, overridesMap, hi
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, marginBottom: 6 }}>
                       <span style={{ color: S.muted }}>Total Gal / Load</span>
                       <span style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                        {lockTag(galLocked)}
                         <input type="number" step="0.01"
-                          value={vaGalRaw[p.matchName] !== undefined ? vaGalRaw[p.matchName] : (calc ? calc.usageGal.toFixed(2) : "0.00")}
-                          disabled={p.isNTreatment ? loadWeightTons <= 0 : acresPerLoad <= 0}
+                          value={galLocked && vaGalRaw[p.matchName] !== undefined ? vaGalRaw[p.matchName] : (calc ? calc.usageGal.toFixed(2) : "0.00")}
+                          disabled={p.isNTreatment ? loadWeightTons <= 0 : false}
                           onChange={e => onVaGalChange(p, e.target.value)}
                           onFocus={e => e.target.select()} onMouseUp={e => e.preventDefault()}
                           onClick={e => e.stopPropagation()}
-                          style={{ width: 65, padding: "4px 6px", background: S.card, border: "1px solid " + S.border, borderRadius: 6, color: S.text, fontSize: 13, textAlign: "center", outline: "none", opacity: (p.isNTreatment ? loadWeightTons <= 0 : acresPerLoad <= 0) ? .5 : 1 }} />
+                          style={{ width: 65, padding: "4px 6px", background: S.card, border: "1px solid " + S.border, borderRadius: 6, color: S.text, fontSize: 13, textAlign: "center", outline: "none", opacity: (p.isNTreatment ? loadWeightTons <= 0 : false) ? .5 : 1 }} />
                         <span style={{ fontSize: 10, color: S.muted }}>gal</span>
                       </span>
                     </div>
@@ -3842,6 +3878,39 @@ function CPRatePopover({ editing, onClose, onChange, onReset }) {
   );
 }
 function clampNum(n, lo, hi) { return Math.min(Math.max(n, lo), hi); }
+
+// Downloads a real .csv of a Frank Moore price update (2026-11-02, per
+// Nathan: "attach a spreadsheet... instead of putting it all in the body of
+// the email", same as his FertHub Till-It Pricing CSVs) -- Product,
+// Package, Item #, Tier, District, New Price, one row per change. Shared by
+// both Frank-email paths (the Pricing section's PricingSqlPanel and the
+// Profit Sheet's own, separately-built price-edit system). A mailto: link
+// can only ever pre-fill a subject/body -- there's no browser API that can
+// attach a file to an email someone hasn't sent yet, so downloading the
+// file and opening a short email referencing it (same Blob+<a download>
+// trick FertHub's own CSV exports already use) is as automatic as this can
+// get; whoever sends it still has to drag the file onto the email
+// themselves before hitting send.
+function downloadPriceCSV(edits, today) {
+  const csvEsc = v => { const s = String(v ?? ""); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+  const tierLabel = t => t === "wholesale" ? "Wholesale" : t === "floor" ? "Floor" : "Target";
+  const rows = [["Product", "Package", "Item #", "Tier", "District", "New Price"]];
+  edits.forEach(ov => {
+    const dist = ov.dist === "wtx" ? "West TX" : ov.dist === "etx" ? "East TX" : (ov.dist && ov.dist !== "any" ? ov.dist : "");
+    rows.push([ov.productName, ov.pkg || "", ov.item, tierLabel(ov.tier), ov.tier === "wholesale" ? "" : dist, ov.newPrice.toFixed(2)]);
+  });
+  const csv = rows.map(r => r.map(csvEsc).join(",")).join("\n");
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `Frank_Pricing_Update_${(today || "").replace(/[,\s]+/g, "_")}.csv`;
+  link.style.visibility = "hidden";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
 
 function CPPairingCalculator({ activeLocation, locations, txData, isAdmin, district, overridesMap, hideCost, profile }) {
   const [pairings, setPairings] = useState([]);
@@ -5454,16 +5523,14 @@ function ProfitSheet({ defaultDistrict, txData, natData, overridesMap, session, 
     const today = new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" });
     const emailEdits = allPriceEdits.filter(ov => ov.tier === "floor" || ov.tier === "wholesale")
       .sort((a, b) => (a.item - b.item) || (a.tier === b.tier ? 0 : a.tier === "floor" ? -1 : 1));
-    const lines = emailEdits.map(ov => {
-      const effDist = (ov.dist && ov.dist !== "any") ? ov.dist : dist;
-      const full = effDist === "wtx" ? "West TX" : effDist === "etx" ? "East TX" : effDist;
-      const abbrev = effDist === "wtx" ? "W TX" : effDist === "etx" ? "E TX" : effDist;
-      const head = `${ov.productName}${ov.pkg ? " (" + ov.pkg + ")" : ""} — Item #${ov.item} — `;
-      return ov.tier === "wholesale"
-        ? `${head}(${abbrev} Wholesale): $${ov.newPrice.toFixed(2)}`
-        : `${head}(${full}) Floor: $${ov.newPrice.toFixed(2)} `;
-    });
-    const body = `Hey Frank,\n\nPlease update the following Floor and Wholesale prices for ${today}:\n\n${lines.join("\n")}\n\nThanks,\nNathan`;
+    // District normalized to the real wtx/etx BEFORE handing off to the
+    // shared CSV writer (wholesale overrides here carry dist:"any", same
+    // "fall back to whichever district is currently being viewed" rule
+    // the email body lines above already use) -- keeps downloadPriceCSV()
+    // itself simple/shared, not two different fallback behaviors baked in.
+    const csvEdits = emailEdits.map(ov => ({ ...ov, dist: (ov.dist && ov.dist !== "any") ? ov.dist : dist }));
+    downloadPriceCSV(csvEdits, today);
+    const body = `Hey Frank,\n\nPlease update the Floor and Wholesale prices in the attached spreadsheet for ${today}.\n\nThanks,\nNathan`;
     Analytics.track("sheet_price_email_frank", { count: emailEdits.length });
     try { navigator.clipboard?.writeText(body); } catch (e) {}
     setEmailedToFrank(true); setTimeout(() => setEmailedToFrank(false), 2500);
@@ -6277,7 +6344,7 @@ function ProfitSheet({ defaultDistrict, txData, natData, overridesMap, session, 
               <div style={{ padding: "0 20px" }}>
                 <button onClick={emailFloorWholesaleToFrank}
                   style={{ width: "100%", fontSize: 12, fontWeight: 700, color: "#fff", background: "linear-gradient(135deg," + S.blue + ",#4a7fb5)", border: "none", borderRadius: 8, padding: "9px 14px", cursor: "pointer" }}>
-                  {emailedToFrank ? "✓ Email opened (text also copied)" : "📧 Email Floor & Wholesale Prices to Frank Moore"}
+                  {emailedToFrank ? "✓ Spreadsheet downloaded + email opened — attach it before sending" : "📧 Email Floor & Wholesale Prices to Frank Moore"}
                 </button>
               </div>
             )}
@@ -7224,20 +7291,8 @@ function PricingSqlPanel({ overrides, sql, onGenerate, onClearOne, onClearAll, o
   // case the mail client doesn't pick up a long mailto body cleanly.
   async function emailPricesToFrank() {
     const today = new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" });
-    // Exact template Nathan asked for (2026-10-27) -- Floor and Wholesale
-    // use two different label shapes on purpose: Floor spells out the full
-    // district before the word "Floor" ("(East TX) Floor: $X.XX"),
-    // Wholesale abbreviates it folded into one parenthetical with the word
-    // "Wholesale" ("(E TX Wholesale): $X.XX").
-    const lines = emailRows.map(([key, ov]) => {
-      const full = ov.dist === "wtx" ? "West TX" : ov.dist === "etx" ? "East TX" : ov.dist;
-      const abbrev = ov.dist === "wtx" ? "W TX" : ov.dist === "etx" ? "E TX" : ov.dist;
-      const head = `${ov.productName}${ov.pkg ? " (" + ov.pkg + ")" : ""} — Item #${ov.item} — `;
-      return ov.tier === "wholesale"
-        ? `${head}(${abbrev} Wholesale): $${ov.newPrice.toFixed(2)}`
-        : `${head}(${full}) Floor: $${ov.newPrice.toFixed(2)} `;
-    });
-    const body = `Hey Frank,\n\nPlease update the following Floor and Wholesale prices for ${today}:\n\n${lines.join("\n")}\n\nThanks,\nNathan`;
+    downloadPriceCSV(emailRows.map(([key, ov]) => ov), today);
+    const body = `Hey Frank,\n\nPlease update the Floor and Wholesale prices in the attached spreadsheet for ${today}.\n\nThanks,\nNathan`;
     Analytics.track("price_email_frank", { count: emailRows.length });
     try { await navigator.clipboard.writeText(body); setEmailed(true); setTimeout(() => setEmailed(false), 2500); } catch (e) {}
     const mailto = "mailto:" + PRICING_EMAIL_TO + "?subject=" + encodeURIComponent("Pricing Updates") + "&body=" + encodeURIComponent(body);
@@ -7270,9 +7325,9 @@ function PricingSqlPanel({ overrides, sql, onGenerate, onClearOne, onClearAll, o
             </div>
           ))}
         </div>
-        <button onClick={emailPricesToFrank} disabled={emailRows.length === 0} title={emailRows.length === 0 ? "No Floor or Wholesale changes in this batch" : "Opens a ready-to-send email (also copies the text, just in case)"}
+        <button onClick={emailPricesToFrank} disabled={emailRows.length === 0} title={emailRows.length === 0 ? "No Floor or Wholesale changes in this batch" : "Downloads a spreadsheet of the changes and opens a ready-to-send email -- attach the spreadsheet before sending"}
           style={{ width: "100%", marginBottom: 10, fontSize: 12, fontWeight: 700, color: emailRows.length ? "#fff" : S.muted, background: emailRows.length ? "linear-gradient(135deg," + S.blue + ",#4a7fb5)" : S.tag, border: "none", borderRadius: 8, padding: "9px 14px", cursor: emailRows.length ? "pointer" : "not-allowed" }}>
-          {emailed ? "✓ Email opened (text also copied)" : "📧 Email Floor & Wholesale Prices to Frank Moore (" + emailRows.length + ")"}
+          {emailed ? "✓ Spreadsheet downloaded + email opened — attach it before sending" : "📧 Email Floor & Wholesale Prices to Frank Moore (" + emailRows.length + ")"}
         </button>
         <div style={{ display: "flex", gap: 8, marginBottom: sql ? 10 : 0 }}>
           <button onClick={copySql} style={{ flex: 1, fontSize: 12, fontWeight: 700, color: "#fff", background: "linear-gradient(135deg,#8a1f1f,#c23b3b)", border: "none", borderRadius: 8, padding: "9px 14px", cursor: "pointer" }}>
